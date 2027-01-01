@@ -1,0 +1,181 @@
+name: intent-driven-repo
+version: 1
+description: Multi-repo enterprise workflow - single-repo proposal -> deterministic behaviour specs -> contracts-first design -> adr -> test-first tasks with agent routing
+artifacts:
+  - id: proposal
+    generates: proposal.md
+    description: Single-repo change proposal with governance block
+    template: proposal.md
+    instruction: >
+      Before writing, read `openspec/ontology/ONTOLOGY.yaml` and
+      `openspec/ADR_INDEX.md` from the resolved OpenSpec root
+      (`openspec context --json` -> planningHome.root). Reuse canonical terms,
+      value conventions and in-force decisions verbatim. Read
+      `openspec/SPEC_INDEX.md` first and only then the specs it points at for
+      this domain - never walk `openspec/specs/`.
+
+      Fill the `## Scope` yaml block first. It is machine-checked by
+      `python3 openspec/scripts/validate_governance.py`:
+      - `target_repo`: EXACTLY ONE repository. Never a list, never "and".
+      - `domain`: a `bounded_contexts` key from ONTOLOGY.yaml.
+      - `contract_refs`: store-relative paths of the OpenAPI/AsyncAPI contracts
+      this change creates or consumes; empty list only for pure internal work.
+      - `blast_radius: single-repo` (literal).
+
+      A change that needs code in two repositories MUST be split into two
+      changes, one per repo, linked through the contract in the Store. Never
+      write a task that edits a repo other than `target_repo`.
+
+      Sections: **Why** (1-2 sentences, 50-1000 chars), **What Changes**
+      (breaking ones marked **BREAKING**), **Capabilities** (new / modified,
+      kebab-case, exact existing paths), **Impact**, **Out of Scope**.
+
+      If the stack specialist for `target_repo` is not yet in
+      `~/.qwen/agents/`, put one line at the very top of the file:
+      `> TODO: ospec-agent create <stack>-specialist --category <c>`.
+
+      Be concise. Ambiguity that changes behaviour gets at most 12 direct
+      questions with a recommended default each; anything else is decided and
+      recorded.
+    requires: []
+  - id: specs
+    generates: specs/**/*.md
+    description: Deterministic behavioural contracts per capability
+    template: spec.md
+    instruction: >
+      One file per capability in the proposal, at
+      `specs/<capability-path>/spec.md`. A spec is an observable behaviour
+      contract: no class names, no libraries, no implementation steps.
+
+      Format enforced by `openspec validate --strict`:
+      `## Purpose` for new capabilities only, delta headers
+      (`## ADDED|MODIFIED|REMOVED|RENAMED Requirements`),
+      `### Requirement: <name>` with SHALL/MUST and <=500 chars stating ONE
+      behaviour, `#### Scenario: <name>` with exactly 4 hashtags and
+      **GIVEN** / **WHEN** / **THEN** steps.
+
+      Every mutable or asynchronous requirement MUST carry at least these
+      scenario groups, each literally testable:
+      1. happy path,
+      2. idempotency (same request/message delivered twice -> state unchanged,
+         no duplicate side effect),
+      3. contract limits (invalid payload, oversized payload, rate/quota,
+         unauthorized/other-tenant access),
+      4. partial failure and SAGA compensation, or an explicit `N/A` line
+         saying why none applies.
+      Out-of-order and duplicate-delivery cases belong here, not in design.
+
+      Copy the entire existing requirement block before editing under
+      MODIFIED. Use terms from ONTOLOGY.yaml `canonical_terms`; a
+      `forbidden_synonyms` word anywhere in specs or contracts fails the
+      governance gate.
+    requires:
+      - proposal
+  - id: design
+    generates: design.md
+    description: Contracts-first design with SAGA, NFR and adversarial sections
+    template: design.md
+    instruction: >
+      Contracts before code. Declare the exact REST contract (OpenAPI 3.1 in
+      `contracts/openapi/`) or the async contract (AsyncAPI / SQS-SNS payloads
+      in `contracts/asyncapi/`, topic + queue names, DLQ, routing key,
+      idempotency key) and the schema changes in design.md BEFORE any task
+      exists. If the change touches a shared contract, the contract update is
+      its own change in the Store repo, referenced in `contract_refs`.
+
+      Required sections: **Context**, **Goals / Non-Goals**, **Decisions**,
+      **Contracts**, **Idempotency**, **SAGA & Consistency**, **Data &
+      Migrations**, **Observability**, **Adversarial & Failure Modes**,
+      **Risks / Trade-offs**, **Migration Plan**.
+
+      Non-negotiable when messaging, a database or an external integration is
+      involved:
+      - Idempotency: named key + storage + dedup window for every consumer and
+      every mutating POST/PATCH.
+      - SAGA: ordered steps, the compensation for each step, DLQ + max receive
+      count, timeout and retry policy with backoff, behaviour on
+      out-of-order/duplicate events.
+      - Observability: `correlation_id` propagated HTTP -> queue -> consumer,
+      JSON structured logs, no PII in logs or events.
+      - Migrations: backward compatible with N-1 deployed code (expand then
+      contract, no destructive column drop, no long `LOCK`), and how the
+      contract keeps Mobile/PWA/Workers on N-1 working during rollout.
+
+      Read `<repo>/adr/` and follow `architectural-decision-records`. Consult
+      `aws-mcp` for service limits/IAM and `context7` for library APIs. All
+      local execution targets MiniStack at `http://localhost:4566`.
+    requires:
+      - proposal
+  - id: adr
+    generates: adr.md
+    description: Lean ADR review manifest - only genuinely structural decisions
+    template: adr.md
+    instruction: >
+      Record durable decisions ONLY when this change introduces or supersedes a
+      structural commitment (bounded context boundary, storage/messaging
+      technology, contract versioning policy, migration strategy) that a future
+      change could violate. Library usage, internal refactors and obvious
+      choices get no ADR.
+
+      Follow `architectural-decision-records`: review in-force ADRs in
+      `<repo>/adr/` by following Supersedes links, note the highest sequence
+      number, draft new ones at `<repo>/adr/NNNN-kebab-title.md` with Status
+      proposed, and only flip to accepted after explicit user confirmation.
+      Never edit an accepted ADR - supersede it.
+
+      If nothing qualifies, write the manifest with `None` and move on; do not
+      invent a decision to fill the artifact. After landing ADRs, refresh
+      `openspec/ADR_INDEX.md` with `python3 openspec/scripts/rebuild_spec_index.py`.
+    requires:
+      - design
+  - id: tasks
+    generates: tasks.md
+    description: Test-first task plan with explicit agent routing
+    template: tasks.md
+    instruction: >
+      Shift-left: tests are authored and proven before the behaviour they
+      lock exists. Keep the four numbered groups in order and never collapse
+      testing into a final group.
+
+      Every tracked line MUST be `- [ ] X.Y [agent-name] <what to do> -> verify: <command or observable>`.
+      The bracket tag is mandatory and names the subagent that executes it
+      (see `~/.qwen/agents/`, `ospec-agent list`). Routing:
+      - brownfield survey -> `[legacy-archaeologist]`
+      - contract authoring/validation -> `[contract-guardian]`
+      - schema, migrations, outbox, idempotency store -> `[data-migration-specialist]`
+      - domain code, handlers, UI, unit tests -> `[<stack>-specialist]`
+      - MiniStack provisioning, integration/acceptance runs -> `[ministack-qa-runner]`
+      - security-sensitive surface -> `[security-reviewer]`
+      - spec quality attack before implementation -> `[adversarial-challenger]` (mode spec-attack)
+      - final gate -> `[spec-compliance-auditor]`
+
+      Group 1 contract validation + local infra (docker compose MiniStack on
+      4566, `scripts/init-local-aws.sh`). Group 2 domain unit tests, no I/O.
+      Group 3 implementation + real integration tests against MiniStack
+      (S3/SQS/SNS/DynamoDB/RDS Postgres/Redis) and contract tests. Group 4
+      acceptance tests mapped 1:1 to each GIVEN/WHEN/THEN scenario plus
+      lint/typecheck. Group 5 adversarial QA and the compliance gate.
+
+      Tasks must stay inside `target_repo`. Do not add bookkeeping tasks for
+      specs/docs the group itself owes. Close with a plain-bullet
+      `## Workflow follow-up` listing the governance commands to run
+      (`validate_governance.py`, `rebuild_spec_index.py`, `openspec validate
+      <change> --type change --strict`) and archive.
+    requires:
+      - specs
+      - adr
+apply:
+  requires:
+    - tasks
+  tracks: tasks.md
+  instruction: |
+    Act as a thin dispatcher, not an implementer. For each unchecked task:
+    delegate to the subagent named in its `[agent-tag]`, receive at most 20
+    lines of structured result, and only then mark it `[x]` - never before the
+    stated `verify:` evidence exists. Do not read whole spec trees, archives or
+    verbose logs into this session; the subagent absorbs them.
+    Run `python3 openspec/scripts/validate_governance.py <change>` before the
+    first code task and `python3 openspec/scripts/rebuild_spec_index.py` after
+    the last one. Delegate the test-quality audit to
+    `[adversarial-challenger]` (mode test-saboteur) exactly once.
+    Pause on blockers or on a `[BLOCKER]` finding.

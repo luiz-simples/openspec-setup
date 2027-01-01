@@ -1,0 +1,105 @@
+{
+  "providers": {
+    "qwencloud-token-plan": {
+      "protocol": "openai",
+      "baseUrl": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+      "displayName": "QwenCloud Token Plan for Global/Intl",
+      "models": [
+        {
+          "model": "qwen4-max",
+          "contextWindow": 1000000,
+          "capabilities": {
+            "vision": true,
+            "thinking": {
+              "modes": [
+                "enabled"
+              ],
+              "supportsEffort": true,
+              "supportedEffortLevels": [
+                "low",
+                "high",
+                "xhigh"
+              ]
+            }
+          }
+        },
+        {
+          "model": "glm-5.4",
+          "contextWindow": 1000000,
+          "capabilities": {
+            "thinking": {
+              "modes": [
+                "enabled"
+              ]
+            }
+          }
+        },
+        {
+          "model": "qwen3.8-flash",
+          "contextWindow": 1000000,
+          "capabilities": {
+            "vision": true,
+            "thinking": {
+              "modes": [
+                "enabled"
+              ],
+              "supportsEffort": true,
+              "supportedEffortLevels": [
+                "low",
+                "medium",
+                "xhigh"
+              ]
+            }
+          }
+        },
+        {
+          "model": "auto",
+          "contextWindow": 1000000
+        }
+      ]
+    }
+  },
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "model": {
+    "name": "qwencloud-token-plan/qwen4-max",
+    "preferences": {
+      "qwencloud-token-plan/qwen4-max": {
+        "reasoning": {
+          "enabled": true,
+          "effort": "high"
+        }
+      },
+      "qwencloud-token-plan/qwen3.8-flash": {
+        "reasoning": {
+          "enabled": true,
+          "effort": "low"
+        }
+      },
+      "qwencloud-token-plan/auto": {
+        "contextWindow": 1000000
+      }
+    }
+  },
+  "tools": {
+    "truncateToolOutputThreshold": 30000
+  },
+  "permissions": {
+    "trustDirectories": [
+      "/Users/luiz/openspec"
+    ]
+  },
+  "mcpServers": {
+    "context7": {
+      "command": "/Users/luiz/.local/bin/context7-mcp",
+      "args": []
+    },
+    "aws-mcp": {
+      "url": "https://aws-mcp.us-east-1.api.aws/mcp",
+      "type": "http"
+    }
+  }
+}

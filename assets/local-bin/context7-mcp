@@ -1,0 +1,8 @@
+#!/bin/sh
+# Launcher for the Context7 MCP server.
+# MCP stdio clients only pass a safe env subset to child processes, so the API
+# key is resolved here instead of relying on the caller's environment.
+[ -f "$HOME/.qwen/mcp.env" ] && . "$HOME/.qwen/mcp.env"
+export CONTEXT7_API_KEY="${CONTEXT7_API_KEY:-}"
+[ -n "$CONTEXT7_API_KEY" ] || unset CONTEXT7_API_KEY
+exec npx -y @upstash/context7-mcp@latest "$@"

@@ -1,0 +1,108 @@
+# ONTOLOGY - ubiquitous language and immutable type rules for this system.
+# Read before /openspec-propose. Machine-checked by openspec/scripts/validate_governance.py.
+# Compact on purpose: this file is loaded in every planning session.
+#
+# Replace the seed entries with your real domains. Conventions below are safe
+# defaults for a multi-repo AWS/SAGA system - change them only through an ADR.
+version: 1
+updated: "2026-12-31"
+
+# ---------------------------------------------------------------------------
+# a) Bounded contexts: one owner repo each. A context boundary is a repo boundary.
+#    invariants: 1 context -> 1 owner_repo; 1 change -> 1 target_repo -> 1 context
+# ---------------------------------------------------------------------------
+bounded_contexts:
+  orders:
+    owner_repo: api-orders
+    category: backend
+    purpose: Order intake, pricing lock, order state machine.
+    owns: [orders, order-items, idempotency-keys, order-events]
+    not_owns: [payments, settlement, customer-identity, notification-delivery]
+  payments:
+    owner_repo: api-payments
+    category: backend
+    purpose: Charging, refunds, PSP reconciliation.
+    owns: [payments, refunds, psp-callbacks]
+    not_owns: [orders, ledger-balances, customer-identity]
+
+# ---------------------------------------------------------------------------
+# b) Canonical terms. Code, DB, routes, events and UI copy MUST use `id` naming.
+#    forbidden_synonyms fail the governance gate (spec + contract text only).
+# ---------------------------------------------------------------------------
+canonical_terms:
+  order:
+    definition: A customer's confirmed intent to buy, in a governed state machine.
+    id: ord_{uuid7}
+    forbidden_synonyms: [purchase, transaction, booking, sale]
+  payment:
+    definition: An attempt to move money for exactly one order.
+    id: pay_{uuid7}
+    forbidden_synonyms: [charge, transaction, debit]
+  tenant:
+    definition: Isolation boundary owning users, data and quotas.
+    id: tnt_{ulid}
+    forbidden_synonyms: [organization, account, company, client]
+  correlation_id:
+    definition: Identifier threading one business flow across HTTP and queues.
+    id: uuid7
+    forbidden_synonyms: [trace_id, request_id, x-trace]
+  idempotency_key:
+    definition: Caller-supplied key making one mutating request repeatable.
+    id: idem_{base64url}
+    forbidden_synonyms: [dedupe_key, nonce, unique_key]
+
+# ---------------------------------------------------------------------------
+# c) Value conventions - immutable across repos.
+# ---------------------------------------------------------------------------
+value_conventions:
+  money: { type: integer, unit: cents, currency_field: currency, currency_format: ISO-4217, no_float: true }
+  timestamp: { format: ISO-8601, timezone: UTC, suffix: Z, no_local_time: true }
+  identifier: { format: uuid7, alternative: ULID, prefix_style: "{ctx3}_{id}" }
+  pagination: { strategy: cursor, request: [limit, cursor], response: [items, next_cursor], max_limit: 200, no_offset: true }
+  api_envelope: { success: raw_resource, error: [type, title, status, detail, instance, correlation_id] }
+  error_taxonomy: { format: "problem+json (RFC9457)", code_style: SCREAMING_SNAKE }
+  http_headers: { correlation: X-Correlation-Id, idempotency: Idempotency-Key, api_version: X-Api-Version }
+  naming: { files: kebab-case, db: snake_case, api_paths: kebab-case, json_fields: snake_case, events: "context.action.vN" }
+
+# ---------------------------------------------------------------------------
+# d) State machines for critical entities. Any transition not listed is illegal.
+# ---------------------------------------------------------------------------
+state_machines:
+  order:
+    initial: DRAFT
+    states: [DRAFT, PENDING_PAYMENT, PAID, FULFILLED, CANCELLED, FAILED]
+    transitions:
+      - { from: DRAFT, to: PENDING_PAYMENT, on: order.submitted.v1, compensate: revert_to_DRAFT }
+      - { from: PENDING_PAYMENT, to: PAID, on: payment.succeeded.v1, compensate: refund_and_reopen }
+      - { from: PENDING_PAYMENT, to: FAILED, on: payment.failed.v1, compensate: release_stock }
+      - { from: PAID, to: FULFILLED, on: fulfillment.completed.v1, compensate: cancel_and_refund }
+      - { from: PAID, to: CANCELLED, on: order.cancelled.v1, compensate: refund }
+    terminal: [FULFILLED, CANCELLED, FAILED]
+  payment:
+    initial: AUTHORIZED
+    states: [AUTHORIZED, CAPTURED, REFUNDING, REFUNDED, DECLINED]
+    transitions:
+      - { from: AUTHORIZED, to: CAPTURED, on: payment.captured.v1, compensate: void }
+      - { from: CAPTURED, to: REFUNDING, on: refund.requested.v1, compensate: none }
+      - { from: REFUNDING, to: REFUNDED, on: refund.settled.v1, compensate: retry_refund }
+    terminal: [REFUNDED, DECLINED]
+
+# ---------------------------------------------------------------------------
+# e) Event envelope - mandatory for every SQS / SNS / EventBridge message.
+# ---------------------------------------------------------------------------
+event_envelope:
+  required:
+    event_id: uuid7            # unique per emission, used for dedup at consumer
+    event_type: "context.action.vN"
+    event_version: integer
+    occurred_at: ISO-8601 UTC
+    producer: bounded_context id (e.g. orders)
+    correlation_id: uuid7
+    causation_id: event_id of the message that triggered this one
+    idempotency_key: caller or process scoped key
+    tenant_id: tnt_{ulid}
+    payload: object            # contract-defined body, never PII in transit fields
+  transport:
+    sqs: { fifo_group: "{tenant_id}:{aggregate_id}", visibility_timeout_s: 30, max_receive_count: 3, dlq_suffix: "-dlq" }
+    sns: { delivery: fanout, dedup: message-deduplication-id = idempotency_key }
+    retry: { strategy: exponential, base_ms: 500, max_attempts: 5, jitter: full }

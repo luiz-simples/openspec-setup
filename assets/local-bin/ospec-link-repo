@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# ospec-link-repo — bind a code repository to an OpenSpec Store as a pointer repo.
+#
+#   ospec-link-repo <store-id> <repo-path> [--legacy] [--category backend|frontend|worker|mobile]
+#
+# Writes openspec/config.yaml as a store pointer (config only: no local specs/
+# changes/ directories, otherwise OpenSpec stops consulting the store), renders
+# AGENTS.md + PITFALLS.md, adds docker-compose.ministack.yml when missing, and
+# creates the workset <store>-<repo> pairing exactly [store + this repo].
+set -euo pipefail
+
+BP="${OPENSPEC_BLUEPRINT:-$HOME/.openspec-templates/store-blueprint}"
+[ $# -ge 2 ] || { sed -n '2,8p' "$0" >&2; exit 64; }
+STORE="$1"; REPO="$(cd "$2" 2>/dev/null && pwd -P || { echo "FAIL repo path not found: $2" >&2; exit 1; })"
+shift 2
+LEGACY=0; CATEGORY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --legacy) LEGACY=1 ;;
+    --category) CATEGORY="$2"; shift ;;
+    *) echo "unknown option: $1" >&2; exit 64 ;;
+  esac
+  shift
+done
+
+command -v openspec >/dev/null || { echo "FAIL openspec CLI not on PATH" >&2; exit 1; }
+REPO_NAME="$(basename "$REPO")"
+
+# ---- store must be registered and healthy -----------------------------------
+STORE_JSON="$(openspec store list --json 2>/dev/null || echo '{}')"
+STORE_PATH="$(printf '%s' "$STORE_JSON" | python3 -c '
+import json,sys
+try: stores=json.load(sys.stdin).get("stores",[])
+except Exception: stores=[]
+print(next((s["root"] for s in stores if s["id"]==sys.argv[1]),""))' "$STORE")"
+if [ -z "$STORE_PATH" ]; then
+  echo "FAIL store '$STORE' is not registered. Create it first:" >&2
+  echo "     ospec-init-system $STORE $PWD" >&2
+  exit 1
+fi
+[ -d "$STORE_PATH" ] || { echo "FAIL registered store path is missing: $STORE_PATH" >&2; exit 1; }
+if [ ! -f "$STORE_PATH/openspec/ontology/ONTOLOGY.yaml" ]; then
+  echo "WARN store has no ontology: $STORE_PATH/openspec/ontology/ONTOLOGY.yaml" >&2
+fi
+
+MODE=http
+[ -f "$HOME/.openspec-templates/ministack.env" ] && MODE="$(grep -o 'MINISTACK_MODE=[a-z]*' "$HOME/.openspec-templates/ministack.env" | cut -d= -f2 || echo http)"
+MODE="${MODE:-http}"
+
+# ---- stack detection --------------------------------------------------------
+detect() {
+  [ -f "$REPO/go.mod" ] && { echo "golang backend"; return; }
+  if [ -f "$REPO/composer.json" ]; then
+    grep -qi '"laravel/' "$REPO/composer.json" && { echo "laravel backend"; return; }
+    echo "php backend"; return
+  fi
+  if [ -f "$REPO/package.json" ]; then
+    local deps
+    deps="$(python3 - "$REPO/package.json" <<'PYX'
+import json, sys
+try:
+    p = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+d = {}
+d.update(p.get("dependencies") or {})
+d.update(p.get("devDependencies") or {})
+print(" ".join("%s=%s" % (k.replace("/", "__"), v) for k, v in d.items()))
+PYX
+)"
+    ver() { printf '%s' "$deps" | tr ' ' '\n' | grep "^$1=" | head -1 | cut -d= -f2- | tr -d '^~v'; }
+    if [ -n "$(ver react-native)" ] || [ -n "$(ver expo)" ]; then echo "react-native mobile"; return; fi
+    if [ -n "$(ver vue)" ]; then
+      case "$(ver vue)" in 2.*) echo "vue2 frontend"; return ;; *) echo "vue3 frontend"; return ;; esac
+    fi
+    [ -n "$(ver svelte)" ] && { echo "svelte frontend"; return; }
+    [ -n "$(ver @angular__core)" ] && { echo "angular frontend"; return; }
+    [ -n "$(ver react)" ] && { echo "react frontend"; return; }
+    echo "node backend"; return
+  fi
+  if [ -f "$REPO/pubspec.yaml" ] && grep -qi 'flutter' "$REPO/pubspec.yaml"; then echo "flutter mobile"; return; fi
+  if [ -f "$REPO/pyproject.toml" ] || [ -f "$REPO/requirements.txt" ]; then echo "python backend"; return; fi
+  echo "unknown backend"
+}
+DETECT="$(detect)"
+STACK="${DETECT%% *}"; [ -n "$CATEGORY" ] || CATEGORY="${DETECT##* }"
+SPECIALIST="${STACK}-specialist"
+
+# ---- pointer config ---------------------------------------------------------
+echo "==> $REPO/openspec/config.yaml  (pointer -> $STORE)"
+mkdir -p "$REPO/openspec"
+if [ -d "$REPO/openspec/specs" ] || [ -d "$REPO/openspec/changes" ]; then
+  cat >&2 <<'WARN'
+WARN this repo has its own openspec/specs or openspec/changes directory.
+     A store pointer is only consulted when the local openspec/ holds config
+     only. Move local planning artifacts into the store, or keep dual roots.
+WARN
+fi
+cat > "$REPO/openspec/config.yaml" <<EOF
+schema: intent-driven-repo
+store: $STORE
+
+context: |
+  Repository: $REPO_NAME ($CATEGORY, stack: $STACK). target_repo is always '$REPO_NAME'.
+  Specs, contracts, ontology and ADRs live in store '$STORE' - never create them here.
+  Local AWS emulation: source ~/.openspec-templates/ministack.env ($MODE, :4566).
+  Stack agent for tasks.md routing: [$SPECIALIST].
+
+rules:
+  proposal:
+    - "target_repo must be '$REPO_NAME' and domain must be the bounded context this repo owns." 
+    - "Never plan edits outside '$REPO_NAME'; other repos get their own change." 
+  tasks:
+    - "Every task carries a [agent-name] tag and a '-> verify' clause with evidence." 
+    - "Groups: 1 contract+MiniStack, 2 unit, 3 MiniStack integration, 4 acceptance 1:1, 5 adversarial." 
+EOF
+
+# ---- agent contract + memory + compose --------------------------------------
+echo "==> AGENTS.md, PITFALLS.md, docker-compose.ministack.yml"
+sed -e "s|__REPO__|$REPO_NAME|g" -e "s|__STORE__|$STORE|g" -e "s|__MINISTACK_MODE__|$MODE|g" \
+    "$BP/AGENTS.md" > "$REPO/AGENTS.md"
+[ -f "$REPO/PITFALLS.md" ] || sed -e "s|__REPO__|$REPO_NAME|g" -e "s|__STORE__|$STORE|g" \
+    "$BP/PITFALLS.md" > "$REPO/PITFALLS.md"
+[ -f "$REPO/docker-compose.ministack.yml" ] || cp "$BP/docker-compose.ministack.yml" "$REPO/"
+mkdir -p "$REPO/.qwen/agents"
+
+# ---- workset ---------------------------------------------------------------
+WS="${STORE}-${REPO_NAME}"
+echo "==> workset $WS  [store + this repo]"
+if openspec workset list --json 2>/dev/null | grep -q "\"name\": \"$WS\""; then
+  echo "  already exists, leaving it alone"
+else
+  openspec workset create "$WS" --member "$STORE_PATH" --member "$REPO" --json >/dev/null \
+    && echo "  created: open it with  openspec workset open $WS"
+fi
+
+# ---- legacy baseline guide --------------------------------------------------
+if [ "$LEGACY" -eq 1 ]; then
+  echo "==> LEGACY-BASELINE.md (brownfield extraction guide)"
+  cat > "$REPO/LEGACY-BASELINE.md" <<EOF
+# Legacy baseline extraction — $REPO_NAME
+
+Goal: describe what the system does today as active specs, without rewriting it.
+Everything is written into store \`$STORE\`; this repository is not modified.
+
+## 1. Inventory (read-only, run here)
+
+\`\`\`bash
+# entry points
+grep -rniE "router\.(get|post|put|patch|delete)|@(Get|Post|Put|Patch|Delete)Mapping|app\.(route|get|post)|@app\.(route|get|post)" src app 2>/dev/null | head -80
+grep -rniE "@(Subscribe|Queue|KafkaListener|EventListener)|consumer|handler" src app 2>/dev/null | head -40
+grep -rniE "SELECT .* FROM|DB::|createQueryBuilder|sequelize|prisma|gorm|boto3" src app 2>/dev/null | head -40
+\`\`\`
+
+Also list: scheduled jobs, cron, DB triggers, stored procedures, feature flags,
+env vars, outbound HTTP calls, files on disk, direct DB access by other systems.
+
+## 2. Ownership map
+
+Ask \`[legacy-archaeologist]\` to produce, per entry point: capability name,
+observable behaviour, tables touched, events emitted/consumed, hidden coupling.
+It writes only into the store (\`openspec/specs\`, \`openspec/contracts\`,
+\`PITFALLS.md\`) and never edits source.
+
+## 3. Baseline changes (one capability at a time)
+
+\`\`\`bash
+cd $STORE_PATH
+openspec new change baseline-$REPO_NAME-<capability> --schema intent-driven-repo
+\`\`\`
+
+Each baseline change contains:
+- a characterization spec (\`GIVEN/WHEN/THEN\` describing current behaviour, bugs included),
+- the contract extracted from the running code (OpenAPI from routes/serializers,
+  AsyncAPI from publishers/consumers),
+- a task group that only adds tests proving the current behaviour (no refactor).
+
+## 4. Anti-corruption layer
+
+Where legacy vocabulary diverges from \`ONTOLOGY.yaml\`, record the mapping in the
+store and place the ACL at the boundary. Legacy names stay inside legacy code.
+
+## 5. Gates
+
+\`\`\`bash
+python3 $STORE_PATH/openspec/scripts/validate_governance.py --root $STORE_PATH baseline-$REPO_NAME-<capability> --include-main
+python3 $STORE_PATH/openspec/scripts/rebuild_spec_index.py --root $STORE_PATH
+\`\`\`
+
+## Rules
+
+- Never delete legacy behaviour in a baseline change; add a deprecation change later.
+- Never write a spec you have not proven with a test against the running code.
+- Budget: 1 characterization suite per capability, then stop and review.
+EOF
+fi
+
+echo
+echo "done."
+echo "  repo:    $REPO"
+echo "  store:   $STORE  ($STORE_PATH)"
+echo "  stack:   $STACK  -> tasks.md tag [$SPECIALIST]"
+echo "  check:   cd $REPO && openspec context"
+case "$SPECIALIST" in
+  golang-specialist|vue2-specialist|vue3-specialist|svelte-specialist|laravel-specialist|php-specialist) ;;
+  *) echo "  create the specialist if missing: ospec-agent create $SPECIALIST --category $CATEGORY --from-repo $REPO" ;;
+esac
+[ -f "$HOME/.qwen/agents/$SPECIALIST.md" ] || [ -f "$REPO/.qwen/agents/$SPECIALIST.md" ] \
+  || echo "  (not installed yet: $SPECIALIST)"

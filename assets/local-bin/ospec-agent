@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# ospec-agent — manage stack specialists used by tasks.md [agent-tag] routing.
+#
+#   ospec-agent list
+#   ospec-agent create <name> [--scope global|project] [--category backend|frontend|worker|mobile]
+#                        [--from-repo <path>] [--model <id>] [--force]
+#   --model defaults by category: backend/worker glm-5.4, frontend/mobile qwen3.8-flash
+#   ospec-agent override <name>
+#
+# global  -> ~/.qwen/agents/<name>.md   (shared by every repo on this machine)
+# project -> ./.qwen/agents/<name>.md   (only this repository)
+# override copies a global agent into the project so a legacy repo can diverge.
+set -euo pipefail
+
+GDIR="$HOME/.qwen/agents"
+PDIR="$PWD/.qwen/agents"
+
+usage() { sed -n '2,10p' "$0"; }
+
+# ---------------------------------------------------------------- list
+cmd_list() {
+  printf '%-34s %-9s %-8s %-26s %-16s %s\n' AGENT SCOPE EFFORT MODEL MCP DESCRIPTION
+  for dir in "$GDIR:user" "$PDIR:project"; do
+    d="${dir%%:*}"; scope="${dir##*:}"
+    [ -d "$d" ] || continue
+    for f in "$d"/*.md; do
+      [ -e "$f" ] || continue
+      name="$(basename "$f" .md)"
+      desc="$(awk '/^description:/{sub(/^description:[ ]*/,"");print;exit}' "$f" | cut -c1-58)"
+      eff="$(awk '/^effort:/{print $2; exit}' "$f")"
+      mdl="$(awk '/^model:/{print $2; exit}' "$f")"
+      mcp="$(awk '/^mcpServers:/{print substr($0,index($0,"[")); exit}' "$f")"
+      printf '%-34s %-9s %-10s %-26s %s %s\n' "$name" "$scope" "${eff:--}" "${mdl#qwencloud-token-plan/}" "${mcp:-none}" "$desc"
+    done
+  done | sort -k1,1
+}
+
+# ------------------------------------------------------------- inspect
+inspect_repo() {
+  local repo="$1"
+  [ -d "$repo" ] || { echo "FAIL --from-repo path not found: $repo" >&2; return 1; }
+  python3 - "$repo" <<'PYEOF'
+import json, re, sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+out = []
+
+
+def read(p):
+    try:
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+if (repo / "go.mod").is_file():
+    g = read(repo / "go.mod")
+    v = re.search(r"^go\s+(\S+)", g, re.M)
+    out.append("go %s" % (v.group(1) if v else "?"))
+    for line in g.splitlines():
+        m = re.match(r"\s*([a-zA-Z0-9_./\-]+)\s+(v[\w.\-+]+)\s*$", line)
+        if m and any(k in m.group(1) for k in ("gin", "chi", "echo", "fiber", "gorm", "sqlx", "aws-sdk-go", "testify", "cobra")):
+            out.append("%s %s" % (m.group(1).split("/")[-1], m.group(2)))
+
+if (repo / "composer.json").is_file():
+    try:
+        c = json.loads(read(repo / "composer.json"))
+    except json.JSONDecodeError:
+        c = {}
+    req = dict((c.get("require") or {}), **(c.get("require-dev") or {}))
+    php = (c.get("require") or {}).get("php", "?")
+    out.append("php %s" % php)
+    for k in sorted(req):
+        if re.match(r"^(laravel/|illuminate/|symfony/|phpunit|pestphp|codeigniter|slim|laminas|aws/)", k):
+            out.append("%s %s" % (k, req[k]))
+
+for name in ("package.json",):
+    f = repo / name
+    if f.is_file():
+        try:
+            p = json.loads(read(f))
+        except json.JSONDecodeError:
+            p = {}
+        d = {}
+        d.update(p.get("dependencies") or {})
+        d.update(p.get("devDependencies") or {})
+        for k in ("vue", "svelte", "react", "next", "nuxt", "typescript", "@angular/core", "pinia", "vuex",
+                  "@vue/composition-api", "vite", "webpack", "vitest", "jest", "cypress", "playwright",
+                  "@testing-library/svelte", "eslint", "node"):
+            if k in d:
+                out.append("%s %s" % (k, d[k]))
+        s = p.get("scripts") or {}
+        for k in ("test", "lint", "typecheck", "build", "e2e"):
+            if k in s:
+                out.append("script %s: %s" % (k, s[k][:60]))
+
+for name in ("pyproject.toml", "requirements.txt"):
+    f = repo / name
+    if f.is_file():
+        t = read(f)
+        for k in ("django", "fastapi", "flask", "sqlalchemy", "alembic", "celery", "pytest", "boto3", "pydantic"):
+            m = re.search(rf"{k}\s*[=<>~]*\s*([\d.]+)", t, re.I)
+            if m:
+                out.append("%s %s" % (k, m.group(1)))
+
+cfg = [x for x in ("tsconfig.json", "vite.config.ts", "vite.config.js", "vue.config.js", "svelte.config.js",
+                   "webpack.config.js", "phpunit.xml", "phpunit.xml.dist", "pest.xml", "pytest.ini",
+                   "Makefile", "docker-compose.yml", "docker-compose.ministack.yml", ".eslintrc.cjs")
+       if (repo / x).is_file()]
+if cfg:
+    out.append("config: " + ", ".join(cfg))
+
+print("\n".join(out[:24]))
+PYEOF
+}
+
+# ---------------------------------------------------------------- create
+cmd_create() {
+  [ $# -ge 1 ] || { usage >&2; exit 64; }
+  local name="$1"; shift
+  local scope=global category=backend repo="" force=0 model=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --scope) scope="$2"; shift ;;
+      --category) category="$2"; shift ;;
+      --from-repo) repo="$2"; shift ;;
+      --model) model="$2"; shift ;;
+      --force) force=1 ;;
+      *) echo "unknown option: $1" >&2; exit 64 ;;
+    esac
+    shift
+  done
+  case "$name" in
+    *[!a-z0-9-]*) echo "FAIL agent name must be kebab-case: $name" >&2; exit 1 ;;
+  esac
+  case "$category" in
+    backend | worker | frontend | mobile) ;;
+    *) echo "FAIL --category must be backend|worker|frontend|mobile" >&2; exit 1 ;;
+  esac
+
+  local dir mcp base
+  case "$scope" in
+    global) dir="$GDIR" ;;
+    project) dir="$PDIR" ;;
+    *) echo "FAIL --scope must be global|project" >&2; exit 1 ;;
+  esac
+  mkdir -p "$dir"
+  if [ -f "$dir/$name.md" ] && [ "$force" -eq 0 ]; then
+    echo "FAIL $dir/$name.md exists (use --force to overwrite)" >&2
+    exit 1
+  fi
+
+  case "$category" in
+    frontend | mobile)
+      mcp="[context7]"
+      model="${model:-qwen3.8-flash}" ;;
+    *)
+      mcp="[context7, aws-mcp]"
+      model="${model:-glm-5.4}" ;;
+  esac
+
+  local detected=""
+  if [ -n "$repo" ]; then
+    detected="$(inspect_repo "$repo")"
+    [ -n "$detected" ] || { echo "WARN no manifest understood in $repo" >&2; }
+  fi
+
+  local desc stack="${name%-specialist}"
+  case "$category" in
+    frontend) desc="Writes $stack code against the framework version pinned in this repo; verifies build, lint and unit tests." ;;
+    mobile) desc="Writes $stack code for the pinned mobile toolchain; offline-first, backward compatible API, store-safe releases." ;;
+    worker) desc="Implements $stack queue consumers and jobs: idempotent handlers, DLQ, retries, MiniStack-backed integration tests." ;;
+    *) desc="Implements and tests $stack backend code: idiomatic style, contracts, idempotency and MiniStack integration." ;;
+  esac
+  desc="$(printf '%s' "$desc" | cut -c1-160)"
+
+  {
+    echo "---"
+    echo "name: $name"
+    printf 'description: "%s"\n' "$(printf '%s' "$desc" | tr -d '"')"
+    echo "tools: [Read, Grep, Glob, Write, Edit, Bash]"
+    echo "mcpServers: $mcp"
+    model="${model#qwencloud-token-plan/}"
+    echo "model: $model"
+    echo "effort: medium"
+    echo "maxTurns: 40"
+    echo "timeoutMins: 30"
+    echo "---"
+    echo
+    echo "# $name ($(printf '%s' "$category" | tr 'a-z' 'A-Z') specialist)"
+    echo
+    echo "You implement behaviour owned by the current repository only, inside the"
+    echo "\`target_repo\` of the active OpenSpec change. Specs say *what*, design says *how*,"
+    echo "your job is the code plus the tests that prove it."
+    echo
+    echo "## Every session, in this order"
+    echo
+    echo "1. Read \`AGENTS.md\` and \`PITFALLS.md\` in the repository root (short, mandatory)."
+    echo "2. Read the manifest (\`go.mod\` / \`composer.json\` / \`package.json\` / \`pyproject.toml\`)"
+    echo "   and pin your assumptions to the **versions found there**, not to memory."
+    echo "3. \`query-docs\` on the \`context7\` MCP for any API you are not 100% sure of, with the"
+    echo "   library's exact version. Do this before writing code, not after it fails."
+    echo "4. Read the change's spec scenarios you are implementing; each one becomes a test."
+    echo
+    echo "## Rules for this stack"
+    case "$category" in
+      frontend)
+        cat <<'EOF'
+- Detect the framework major from the manifest and stay inside it:
+  - Vue 2: Options API, Vuex, Vue Router 3, `vue-composition` only if `@vue/composition-api`
+    is a declared dependency. Composition API, `ref()`/`reactive()`, Pinia, Vite-only syntax
+    and Vue 3 slots/`v-model` argument forms are **errors** in a Vue 2 repo.
+  - Vue 3: Composition API + `<script setup>`, Pinia, and no `Vue.prototype` patterns.
+  - Svelte: check `svelte` major — Svelte 4 stores and `export let` vs Svelte 5 runes
+    (`$state`, `$derived`, `$effect`). Mixing them is a build-breaking defect.
+  - React: hooks only, no class components unless the file already is one.
+  - Angular: typed DI, `standalone: true` when the app is standalone.
+- Never call AWS or a backend directly from a component: go through the API client built
+  from the store's OpenAPI contract.
+- State changes that the spec calls observable must be asserted in tests, not eyeballed.
+- Accessibility and loading/error/empty states are part of the requirement, not polish.
+EOF
+        ;;
+      mobile)
+        cat <<'EOF'
+- Check the SDK/runtime version and the minimum OS target in the manifest/project config.
+- API compatibility is a hard constraint: the app binary in the store cannot be force
+  updated, so every consumed contract must tolerate the previous release (N-1) for weeks.
+  Never assume a field the server may not send; degrade gracefully and log once.
+- Offline/retry behaviour, idempotent submissions (the user double-taps) and network
+  timeout UX are requirements, not extras.
+- Keep secrets out of the bundle; auth tokens in secure storage, never in shared prefs.
+- No AWS SDK calls from the client — mobile talks to the backend contracts only.
+EOF
+        ;;
+      worker)
+        cat <<'EOF'
+- Consumers must be idempotent by construction: dedupe on the envelope's `event_id` or
+  the message's `idempotency_key` before doing work, and prove it by processing twice.
+- Handle poison messages: bounded retries, exponential backoff, then the DLQ. An
+  unbounded `while true` receive loop is a BLOCKER.
+- Assume at-least-once delivery and out-of-order arrival. Guard state transitions against
+  events that arrive late (ignore, or apply the compensation from ONTOLOGY state_machines).
+- Long work must be checkpointed so a crash resumes instead of duplicating side effects.
+- Never log PII or the whole payload; log `correlation_id`, `event_type`, ids.
+EOF
+        ;;
+      *)
+        cat <<'EOF'
+- Idiomatic style — apply the bullet matching this repository's language:
+  - Go: `context.Context` first argument everywhere, every error checked and wrapped with
+    `%w`, table-driven tests, `gofmt`/`go vet` clean, no goroutine without a cancellation path.
+  - Laravel: thin controllers, FormRequest validation, actions/services through the container,
+    queued Jobs implementing idempotent handle() with `uniqueVia`/`WithoutOverlapping`,
+    Eloquent eager loading (no N+1), Pest or PHPUnit matching what the repo already uses.
+  - PHP: `declare(strict_types=1)`, PSR-12, typed properties, no implicit nullable.
+  - Node/TS: strict tsconfig, no `any` at boundaries, zod/contract validation on input.
+  - Python: type hints, pydantic at the edge, no bare `except:`.
+- Money is integer cents + ISO-4217, timestamps ISO-8601 UTC, ids UUIDv7/ULID, pagination
+  cursor-based — the ontology is not negotiable inside code.
+- Any mutating endpoint takes an idempotency key and returns the original result on replay.
+- DB write plus event publish goes through the transactional outbox; never both best-effort.
+- AWS calls always honour `AWS_ENDPOINT_URL` from the environment so tests hit MiniStack.
+EOF
+        ;;
+    esac
+    echo
+    echo "## Definition of done"
+    echo
+    echo "- Unit tests written **before** the implementation where feasible (red → green)."
+    echo "- Integration/acceptance tests run against MiniStack, never mocked:"
+    echo "  \`source ~/.openspec-templates/ministack.env && ./openspec/scripts/init-local-aws.sh --yes\`."
+    echo "- Lint, typecheck and build pass; the exact commands come from the repo's scripts."
+    echo "- No forbidden_synonyms term from ONTOLOGY.yaml appears in a name, route, column or event."
+    echo "- Nothing outside \`target_repo\` was touched."
+    echo
+    echo "## Report (<=20 lines)"
+    echo
+    echo "- files changed, one line each"
+    echo "- test command run + result counts, and which spec scenarios are now covered"
+    echo "- the scenario that could not be proven, with file:line"
+    echo "- PITFALLS candidate: one line if you hit a repo-specific quirk worth recording"
+    if [ -n "$detected" ]; then
+      echo
+      echo "## Detected baseline (from --from-repo, verify against the current manifest)"
+      echo
+      echo '```'
+      printf '%s\n' "$detected"
+      echo '```'
+    fi
+  } > "$dir/$name.md"
+
+  echo "created: $dir/$name.md  (scope=$scope, category=$category, mcp=$mcp)"
+  echo "tasks.md routing tag: [$name]"
+}
+
+# -------------------------------------------------------------- override
+cmd_override() {
+  [ $# -ge 1 ] || { usage >&2; exit 64; }
+  local name="$1"
+  [ -f "$PDIR/$name.md" ] && { echo "FAIL project already overrides it: $PDIR/$name.md" >&2; exit 1; }
+  local src="$GDIR/$name.md"
+  [ -f "$src" ] || { echo "FAIL no global agent named '$name' ($src)" >&2; exit 1; }
+  mkdir -p "$PDIR"
+  cp "$src" "$PDIR/$name.md"
+  echo "override created: $PDIR/$name.md"
+  echo "Qwen loads the project copy for this repository; edit freely — it is yours now."
+}
+
+[ $# -ge 1 ] || { usage >&2; exit 64; }
+sub="$1"; shift
+case "$sub" in
+  list | ls) cmd_list ;;
+  create) cmd_create "$@" ;;
+  override) cmd_override "$@" ;;
+  inspect) inspect_repo "${1:-$PWD}" ;;
+  -h | --help | help) usage ;;
+  *) echo "unknown subcommand: $sub" >&2; usage >&2; exit 64 ;;
+esac

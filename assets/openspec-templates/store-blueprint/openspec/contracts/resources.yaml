@@ -1,0 +1,29 @@
+# Local resource map consumed by openspec/scripts/init-local-aws.sh.
+# Derived names are also valid here: asyncapi channels already produce
+# <queue>, <queue>-dlq and a topic per channel. Use this file for what the
+# contracts cannot express: buckets, DynamoDB keys, extra visibility budgets.
+#
+# Keep it in the Store, not in code repos: one environment, many consumers.
+
+buckets:
+  # attachments-store:
+  #   versioning: true
+
+tables:
+  # order-intake:
+  #   hash: tenant_pk
+  #   range: order_sk
+  # idempotency:
+  #   hash: key
+
+queues:
+  # order-submitted-v1:
+  #   visibility: "30"
+  # worker-retries:
+  #   visibility: "300"
+
+topics:
+  # order.submitted.v1:
+  #   subscribers:
+  #     - order-submitted-v1
+  #     - audit-log-consumer

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# ospec-init-system — create and register the source-of-truth OpenSpec Store.
+#
+#   ospec-init-system <project> [dir-base] [--remote <git-url>] [--force]
+#
+# Creates <dir-base>/<project>-specs as a registered store, injects the
+# intent-driven-repo blueprint (schema, ontology, contracts, scripts, indexes),
+# writes openspec/config.yaml and makes the initial git commit.
+set -euo pipefail
+
+BP="${OPENSPEC_BLUEPRINT:-$HOME/.openspec-templates/store-blueprint}"
+[ -d "$BP/openspec/schemas/intent-driven-repo" ] || { echo "FAIL blueprint missing at $BP" >&2; exit 1; }
+command -v openspec >/dev/null || { echo "FAIL openspec CLI not on PATH" >&2; exit 1; }
+command -v git >/dev/null || { echo "FAIL git not on PATH" >&2; exit 1; }
+
+[ $# -ge 1 ] || { sed -n '2,7p' "$0" >&2; exit 64; }
+PROJECT="$1"; shift
+BASE="$PWD"
+REMOTE=""
+FORCE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --remote) REMOTE="$2"; shift ;;
+    --force) FORCE=1 ;;
+    *) BASE="$1" ;;
+  esac
+  shift
+done
+
+case "$PROJECT" in
+  *-specs) STORE_ID="$PROJECT" ;;
+  *) STORE_ID="${PROJECT}-specs" ;;
+esac
+BASE="$(mkdir -p "$BASE" && cd "$BASE" && pwd -P)"
+STORE_DIR="$BASE/$STORE_ID"
+
+if [ -e "$STORE_DIR" ] && [ "$FORCE" -eq 0 ]; then
+  echo "FAIL $STORE_DIR already exists (use --force to add missing pieces into it)" >&2
+  exit 1
+fi
+mkdir -p "$STORE_DIR"
+
+echo "==> store setup: $STORE_ID -> $STORE_DIR"
+if [ -n "$REMOTE" ]; then
+  openspec store setup "$STORE_ID" --path "$STORE_DIR" --remote "$REMOTE" --json >/dev/null
+else
+  openspec store setup "$STORE_ID" --path "$STORE_DIR" --json >/dev/null
+fi
+
+echo "==> inject blueprint"
+mkdir -p "$STORE_DIR/openspec/contracts/openapi" "$STORE_DIR/openspec/contracts/asyncapi" \
+         "$STORE_DIR/openspec/ontology" "$STORE_DIR/openspec/scripts" "$STORE_DIR/adr"
+cp -R "$BP/openspec/schemas/." "$STORE_DIR/openspec/schemas/"
+cp -R "$BP/openspec/ontology/." "$STORE_DIR/openspec/ontology/"
+cp -R "$BP/openspec/contracts/." "$STORE_DIR/openspec/contracts/"
+cp -R "$BP/openspec/scripts/." "$STORE_DIR/openspec/scripts/"
+cp "$BP/openspec/SPEC_INDEX.md" "$BP/openspec/CONTRACTS_REGISTRY.md" "$BP/openspec/ADR_INDEX.md" \
+   "$STORE_DIR/openspec/" 2>/dev/null || true
+[ -f "$STORE_DIR/docker-compose.ministack.yml" ] || cp "$BP/docker-compose.ministack.yml" "$STORE_DIR/"
+[ -f "$STORE_DIR/PITFALLS.md" ] || sed -e "s|__REPO__|$STORE_ID|g" -e "s|__STORE__|$STORE_ID|g" \
+   "$BP/PITFALLS.md" > "$STORE_DIR/PITFALLS.md"
+sed -e "s|__REPO__|$STORE_ID|g" -e "s|__STORE__|$STORE_ID|g" \
+    -e "s|__MINISTACK_MODE__|$(grep -o 'MINISTACK_MODE=[a-z]*' "$HOME/.openspec-templates/ministack.env" 2>/dev/null | cut -d= -f2 || echo http)|g" \
+    "$BP/AGENTS.md" > "$STORE_DIR/AGENTS.md"
+find "$STORE_DIR/openspec/scripts" -name '*.sh' -exec chmod +x {} +
+find "$STORE_DIR/openspec/scripts" -name '*.py' -exec chmod +x {} +
+[ -f "$STORE_DIR/.gitignore" ] || cat > "$STORE_DIR/.gitignore" <<'EOF'
+openspec/.governance/
+.DS_Store
+EOF
+
+echo "==> openspec/config.yaml"
+cat > "$STORE_DIR/openspec/config.yaml" <<EOF
+schema: intent-driven-repo
+skillsScope: global
+
+context: |
+  Store $STORE_ID is the single source of truth for one multi-repo system.
+  Contracts live in openspec/contracts; every change binds to one target_repo
+  that owns exactly one bounded context in openspec/ontology/ONTOLOGY.yaml.
+  Code edits never happen in this repository - specs, contracts, ADRs only.
+  Read SPEC_INDEX.md / CONTRACTS_REGISTRY.md / ADR_INDEX.md before any spec.
+
+rules:
+  proposal:
+    - "Include the ## Scope yaml block with target_repo, domain, blast_radius single-repo and contract_refs." 
+    - "A change needing two repositories is two changes." 
+  specs:
+    - "Every mutable or async requirement needs happy path, idempotency, contract-limit and compensation scenarios." 
+  design:
+    - "Contracts are declared before any task exists; idempotency, SAGA, N-1 compatible migrations and correlation_id are mandatory sections." 
+  tasks:
+    - "Every task is '- [ ] X.Y [agent-name] action -> verify: evidence' inside one repository." 
+EOF
+
+echo "==> indexes"
+( cd "$STORE_DIR" && python3 openspec/scripts/rebuild_spec_index.py --root . )
+
+echo "==> git commit"
+( cd "$STORE_DIR" && git add -A \
+  && git -c user.name="${GIT_AUTHOR_NAME:-ospec}" -c user.email="${GIT_AUTHOR_EMAIL:-ospec@local}" \
+       commit -q -m "chore(specs): bootstrap $STORE_ID store from intent-driven-repo blueprint" \
+  || echo "  (nothing to commit)" )
+
+echo
+echo "done."
+echo "  store:   $STORE_ID  ($STORE_DIR)"
+echo "  schema:  intent-driven-repo  (also resolvable globally)"
+echo "  next:    cd $STORE_DIR && openspec context"
+echo "  link a repo:  ospec-link-repo $STORE_ID ~/code/<repo>"
